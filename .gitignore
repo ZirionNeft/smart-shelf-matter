@@ -1,0 +1,15 @@
+/build/
+/build-*/
+/sdkconfig
+/sdkconfig.old
+/managed_components/
+/factory-data/
+.env
+.env.*
+*.log
+*.bin
+*.elf
+*.map
+*.key
+*.pem
+*.p12
