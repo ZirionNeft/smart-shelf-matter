@@ -42,3 +42,6 @@ esp_err_t app_driver_attribute_update(
 );
 
 esp_err_t app_driver_light_set_defaults(uint16_t endpoint_id);
+
+void app_sensors_create(esp_matter::node_t *node);
+void app_sensors_report();

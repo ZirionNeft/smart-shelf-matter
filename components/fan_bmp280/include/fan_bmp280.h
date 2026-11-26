@@ -14,6 +14,15 @@ extern "C" {
  */
 esp_err_t fan_bmp280_start(void);
 
+typedef struct {
+    float temperature_c;
+    float humidity_percent;
+    float pressure_hpa;
+} control_box_readings_t;
+
+/** Copy the latest readings. An unavailable measurement is represented by NaN. */
+control_box_readings_t fan_bmp280_get_readings(void);
+
 #ifdef __cplusplus
 }
 #endif

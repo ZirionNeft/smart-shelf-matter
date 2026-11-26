@@ -299,6 +299,7 @@ extern "C" void app_main()
         );
     }
 
+    app_sensors_create(node);
     esp_err_t err = esp_matter::start(app_event_cb);
 
     ABORT_APP_ON_FAILURE(
@@ -338,6 +339,7 @@ extern "C" void app_main()
     );
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        app_sensors_report();
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }

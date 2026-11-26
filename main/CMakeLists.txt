@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "app_driver.cpp"
+        "app_sensors.cpp"
     INCLUDE_DIRS
         "."
     PRIV_INCLUDE_DIRS

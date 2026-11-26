@@ -1,5 +1,6 @@
 #include "fan_bmp280.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -16,6 +17,10 @@
 #define BMP_SCL_GPIO           19  // GPIO22 is already used by shelf 7.
 #define BMP_I2C_PORT           I2C_NUM_0
 #define BMP_I2C_FREQ_HZ        50000  // Diagnostic: lower speed for existing 10k pull-ups.
+#define AHT_I2C_ADDR           0x38
+#define AHT_STATUS_BUSY        0x80
+#define AHT_STATUS_CALIBRATED  0x08
+#define AHT_MEASUREMENT_MS     90
 
 // The output PWM controls the 12 V fan's POWER through an LR7843 module.
 // This is not the 4-pin fan PWM input specification.
@@ -40,12 +45,19 @@ static mcpwm_gen_handle_t s_pwm_generator;
 
 static i2c_master_bus_handle_t s_i2c_bus;
 static i2c_master_dev_handle_t s_bmp_dev;
+static i2c_master_dev_handle_t s_aht_dev;
 static const uint8_t s_bmp_addresses[] = {0x76, 0x77};
 static i2c_master_dev_handle_t s_bmp_candidates[sizeof(s_bmp_addresses)];
 static uint16_t s_dig_t1;
 static int16_t s_dig_t2;
 static int16_t s_dig_t3;
+static struct {
+    uint16_t p1;
+    int16_t p2, p3, p4, p5, p6, p7, p8, p9;
+} s_pressure_calibration;
 static bool s_started;
+static portMUX_TYPE s_readings_lock = portMUX_INITIALIZER_UNLOCKED;
+static control_box_readings_t s_readings = {NAN, NAN, NAN};
 
 static esp_err_t fan_set_duty(int percent)
 {
@@ -244,7 +256,7 @@ static esp_err_t bmp_init(void)
         return needs_recovery ? bmp_recover_bus(last_error) : last_error;
     }
 
-    uint8_t calib[6];
+    uint8_t calib[24];
     ESP_RETURN_ON_ERROR(bmp_read(0x88, calib, sizeof(calib)), TAG, "BMP280 calibration");
     s_dig_t1 = uint16_le(calib);
     s_dig_t2 = (int16_t)uint16_le(calib + 2);
@@ -252,20 +264,60 @@ static esp_err_t bmp_init(void)
     if (s_dig_t1 == 0 || s_dig_t1 == UINT16_MAX) {
         return ESP_ERR_INVALID_RESPONSE;
     }
+    s_pressure_calibration.p1 = uint16_le(calib + 6);
+    s_pressure_calibration.p2 = (int16_t)uint16_le(calib + 8);
+    s_pressure_calibration.p3 = (int16_t)uint16_le(calib + 10);
+    s_pressure_calibration.p4 = (int16_t)uint16_le(calib + 12);
+    s_pressure_calibration.p5 = (int16_t)uint16_le(calib + 14);
+    s_pressure_calibration.p6 = (int16_t)uint16_le(calib + 16);
+    s_pressure_calibration.p7 = (int16_t)uint16_le(calib + 18);
+    s_pressure_calibration.p8 = (int16_t)uint16_le(calib + 20);
+    s_pressure_calibration.p9 = (int16_t)uint16_le(calib + 22);
 
     // Standby 1000 ms; IIR filter off; default SPI disabled.
     ESP_RETURN_ON_ERROR(bmp_write(0xF5, 0xA0), TAG, "BMP280 config");
-    // Temperature x1, pressure skipped, normal mode.
-    ESP_RETURN_ON_ERROR(bmp_write(0xF4, 0x23), TAG, "BMP280 normal mode");
+    // Temperature and pressure x1, normal mode.
+    ESP_RETURN_ON_ERROR(bmp_write(0xF4, 0x27), TAG, "BMP280 normal mode");
     return ESP_OK;
 }
 
-static esp_err_t bmp_read_temperature(float *temp_c)
+static int32_t bmp_adc20(const uint8_t *bytes)
 {
-    uint8_t raw[3];
-    ESP_RETURN_ON_ERROR(bmp_read(0xFA, raw, sizeof(raw)), TAG, "BMP280 temperature read");
+    return ((int32_t)bytes[0] << 12) | ((int32_t)bytes[1] << 4) | (bytes[2] >> 4);
+}
 
-    const int32_t adc_t = ((int32_t)raw[0] << 12) | ((int32_t)raw[1] << 4) | (raw[2] >> 4);
+static float bmp_pressure_hpa(int32_t adc, int64_t t_fine)
+{
+    if (adc == 0x80000 || s_pressure_calibration.p1 == 0 ||
+        s_pressure_calibration.p1 == UINT16_MAX) {
+        return NAN;
+    }
+
+    // Bosch BMP280 floating-point pressure compensation, with the same sample's t_fine.
+    const double delta = (double)t_fine / 2.0 - 64000.0;
+    const double delta_sq = delta * delta;
+    const double offset =
+        (delta_sq * s_pressure_calibration.p6 / 32768.0 + delta * s_pressure_calibration.p5 * 2.0) / 4.0 +
+        s_pressure_calibration.p4 * 65536.0;
+    const double gain_adjustment =
+        (s_pressure_calibration.p3 * delta_sq / 524288.0 + s_pressure_calibration.p2 * delta) / 524288.0;
+    const double gain = (1.0 + gain_adjustment / 32768.0) * s_pressure_calibration.p1;
+    if (gain <= 0.0) return NAN;
+
+    const double pa = ((1048576.0 - adc) - offset / 4096.0) * 6250.0 / gain;
+    const double correction = (s_pressure_calibration.p9 * pa * pa / 2147483648.0 +
+                               s_pressure_calibration.p8 * pa / 32768.0 +
+                               s_pressure_calibration.p7) / 16.0;
+    const double hpa = (pa + correction) / 100.0;
+    return hpa >= 300.0 && hpa <= 1100.0 ? (float)hpa : NAN;
+}
+
+static esp_err_t bmp_read_measurements(float *temp_c, float *pressure_hpa)
+{
+    uint8_t raw[6];
+    ESP_RETURN_ON_ERROR(bmp_read(0xF7, raw, sizeof(raw)), TAG, "BMP280 pressure/temperature read");
+
+    const int32_t adc_t = bmp_adc20(raw + 3);
     if (adc_t == 0x80000) return ESP_ERR_INVALID_RESPONSE;
 
     // Bosch BMP280 integer temperature compensation, result in 0.01 degrees C.
@@ -277,7 +329,88 @@ static esp_err_t bmp_read_temperature(float *temp_c)
 
     // If sensor reading cannot be trusted, switch to failsafe full speed.
     if (*temp_c < -15.0f || *temp_c > 85.0f) return ESP_ERR_INVALID_RESPONSE;
+    *pressure_hpa = bmp_pressure_hpa(bmp_adc20(raw), t_fine);
     return ESP_OK;
+}
+
+static uint8_t aht_crc(const uint8_t *bytes, size_t len)
+{
+    uint8_t crc = 0xFF;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x31 : 0));
+        }
+    }
+    return crc;
+}
+
+static esp_err_t aht_read_humidity(float *humidity)
+{
+    if (!s_aht_dev) {
+        const i2c_device_config_t device_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = AHT_I2C_ADDR,
+            .scl_speed_hz = BMP_I2C_FREQ_HZ,
+        };
+        const esp_err_t err = i2c_master_bus_add_device(s_i2c_bus, &device_cfg, &s_aht_dev);
+        if (err != ESP_OK) return err;
+    }
+
+    uint8_t status;
+    esp_err_t err = i2c_master_receive(s_aht_dev, &status, 1, 100);
+    if (err != ESP_OK) return err;
+    if (status & AHT_STATUS_BUSY) return ESP_ERR_TIMEOUT;
+    if (!(status & AHT_STATUS_CALIBRATED)) {
+        const uint8_t init[] = {0xBE, 0x08, 0x00};
+        err = i2c_master_transmit(s_aht_dev, init, sizeof(init), 100);
+        if (err != ESP_OK) return err;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    const uint8_t trigger[] = {0xAC, 0x33, 0x00};
+    err = i2c_master_transmit(s_aht_dev, trigger, sizeof(trigger), 100);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(AHT_MEASUREMENT_MS));
+
+    uint8_t data[7];
+    err = i2c_master_receive(s_aht_dev, data, sizeof(data), 100);
+    if (err != ESP_OK) return err;
+    if (data[0] & AHT_STATUS_BUSY) return ESP_ERR_TIMEOUT;
+    if (!(data[0] & AHT_STATUS_CALIBRATED) || aht_crc(data, 6) != data[6]) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    const uint32_t humidity_raw = ((uint32_t)data[1] << 12) | ((uint32_t)data[2] << 4) | (data[3] >> 4);
+    *humidity = (float)humidity_raw * (100.0f / 1048576.0f);
+    return ESP_OK;
+}
+
+static void update_readings(float temperature, float pressure)
+{
+    static esp_err_t previous_aht_error = ESP_ERR_NOT_FINISHED;
+    control_box_readings_t readings = {temperature, NAN, pressure};
+    const esp_err_t err = s_i2c_bus ? aht_read_humidity(&readings.humidity_percent) : ESP_ERR_INVALID_STATE;
+    if (err != previous_aht_error) {
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "AHT20 humidity reporting active at 0x%02X", AHT_I2C_ADDR);
+        } else {
+            ESP_LOGW(TAG, "AHT20 humidity unavailable: %s", esp_err_to_name(err));
+        }
+        previous_aht_error = err;
+    }
+
+    portENTER_CRITICAL(&s_readings_lock);
+    s_readings = readings;
+    portEXIT_CRITICAL(&s_readings_lock);
+}
+
+control_box_readings_t fan_bmp280_get_readings(void)
+{
+    portENTER_CRITICAL(&s_readings_lock);
+    const control_box_readings_t result = s_readings;
+    portEXIT_CRITICAL(&s_readings_lock);
+    return result;
 }
 
 static int target_duty(float temp_c, bool *running)
@@ -319,6 +452,7 @@ static void fan_task(void *arg)
                 (void)fan_set_duty(100);
                 duty = 100;
                 has_temp = false;
+                update_readings(NAN, NAN);
                 vTaskDelay(pdMS_TO_TICKS(SENSOR_RETRY_MS));
                 continue;
             }
@@ -328,13 +462,15 @@ static void fan_task(void *arg)
         }
 
         float temp_c;
-        esp_err_t err = bmp_read_temperature(&temp_c);
+        float pressure_hpa;
+        esp_err_t err = bmp_read_measurements(&temp_c, &pressure_hpa);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Temperature read failed (%s): fan 100%%", esp_err_to_name(err));
             (void)fan_set_duty(100);
             duty = 100;
             has_temp = false;
             sensor_ready = false;
+            update_readings(NAN, NAN);
             vTaskDelay(pdMS_TO_TICKS(SENSOR_RETRY_MS));
             continue;
         }
@@ -377,6 +513,7 @@ static void fan_task(void *arg)
             ESP_LOGI(TAG, "BMP280 raw=%.2f C filtered=%.2f C fan duty=%d%% target=%d%%",
                      temp_c, filtered_c, duty, target);
         }
+        update_readings(temp_c, pressure_hpa);
         vTaskDelay(pdMS_TO_TICKS(SENSOR_POLL_MS));
     }
 }
